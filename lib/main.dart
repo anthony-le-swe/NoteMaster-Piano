@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
 import 'dart:math';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'package:intl/intl.dart';
 import 'dart:ui' as ui;
+import 'package:url_launcher/url_launcher.dart';
 
 // Global locale notifier ("vi" or "en"). Initialized in main().
 late ValueNotifier<String> gLocaleNotifier;
@@ -523,6 +525,7 @@ class TestResult {
   final int solfegeScore;
   final int keyScore;
   final int staffScore;
+  final double speedScore;
   final DateTime timestamp;
   final TestMode mode;
 
@@ -532,7 +535,8 @@ class TestResult {
     required this.audioScore,
     required this.solfegeScore,
     required this.keyScore,
-  required this.staffScore,
+    required this.staffScore,
+    required this.speedScore,
     required this.timestamp,
     required this.mode,
   });
@@ -544,7 +548,8 @@ class TestResult {
         'audioScore': audioScore,
         'solfegeScore': solfegeScore,
         'keyScore': keyScore,
-    'staffScore': staffScore,
+        'staffScore': staffScore,
+        'speedScore': speedScore,
         'timestamp': timestamp.toIso8601String(),
         'mode': mode.toString(),
       };
@@ -557,6 +562,7 @@ class TestResult {
         solfegeScore: json['solfegeScore'] as int,
         keyScore: json['keyScore'] as int,
     staffScore: (json['staffScore'] as int?) ?? 0,
+        speedScore: (json['speedScore'] as num?)?.toDouble() ?? 0.0,
         timestamp: DateTime.parse(json['timestamp'] as String),
         mode: TestMode.values
             .firstWhere((e) => e.toString() == json['mode'] as String),
@@ -579,10 +585,12 @@ class LeaderboardEntry {
 /// Daily progress tracking - store one entry per day
 class DailyProgress {
   final DateTime date;
-  final int testsCompleted; // Number of tests done today
-  final int averageScore; // Average score across all tests today
-  final int bestScore; // Best score today
-  final Map<String, int> categoryScores; // Score by test mode (audioToNote, solfegeToIntl, etc)
+  final int testsCompleted;
+  final int averageScore;
+  final int bestScore;
+  final Map<String, int> categoryScores;
+  final double averageSpeedScore;
+  final double bestSpeedScore;
 
   DailyProgress({
     required this.date,
@@ -590,6 +598,8 @@ class DailyProgress {
     required this.averageScore,
     required this.bestScore,
     required this.categoryScores,
+    required this.averageSpeedScore,
+    required this.bestSpeedScore,
   });
 
   // Get date string in format YYYY-MM-DD for storage key
@@ -601,6 +611,8 @@ class DailyProgress {
     'averageScore': averageScore,
     'bestScore': bestScore,
     'categoryScores': categoryScores,
+    'averageSpeedScore': averageSpeedScore,
+    'bestSpeedScore': bestSpeedScore,
   };
 
   factory DailyProgress.fromJson(Map<String, dynamic> json) => DailyProgress(
@@ -609,6 +621,8 @@ class DailyProgress {
     averageScore: json['averageScore'] as int,
     bestScore: json['bestScore'] as int,
     categoryScores: Map<String, int>.from(json['categoryScores'] as Map? ?? {}),
+    averageSpeedScore: (json['averageSpeedScore'] as num?)?.toDouble() ?? 0.0,
+    bestSpeedScore: (json['bestSpeedScore'] as num?)?.toDouble() ?? 0.0,
   );
 }
 
@@ -661,7 +675,7 @@ class ProgressTracker {
     // Get existing daily progress
     final existingJson = _prefs.getString('daily_progress_$dateKey');
     DailyProgress dailyProgress;
-    
+
     if (existingJson != null) {
       dailyProgress = DailyProgress.fromJson(jsonDecode(existingJson) as Map<String, dynamic>);
     } else {
@@ -671,6 +685,8 @@ class ProgressTracker {
         averageScore: 0,
         bestScore: 0,
         categoryScores: {},
+        averageSpeedScore: 0.0,
+        bestSpeedScore: 0.0,
       );
     }
     
@@ -687,12 +703,19 @@ class ProgressTracker {
     final updatedCategoryScores = {...dailyProgress.categoryScores};
     updatedCategoryScores[modeKey] = newCategoryScore;
     
+    final newAverageSpeed = ((dailyProgress.averageSpeedScore * dailyProgress.testsCompleted) + result.speedScore) / newTestCount;
+    final newBestSpeed = dailyProgress.bestSpeedScore == 0.0
+        ? result.speedScore
+        : max(dailyProgress.bestSpeedScore, result.speedScore);
+
     final updatedDaily = DailyProgress(
       date: today,
       testsCompleted: newTestCount,
       averageScore: newAverageScore,
       bestScore: newBestScore,
       categoryScores: updatedCategoryScores,
+      averageSpeedScore: newAverageSpeed,
+      bestSpeedScore: newBestSpeed,
     );
     
     // Save to SharedPreferences
@@ -1645,10 +1668,65 @@ class TestPage extends StatefulWidget {
 
 enum TestMode { mixed, audioToNote, solfegeToIntl, intlToKey, staffNotation }
 
+TestMode _randomPracticeMode(Random rnd) {
+  const practiceModes = [
+    TestMode.audioToNote,
+    TestMode.solfegeToIntl,
+    TestMode.intlToKey,
+    TestMode.staffNotation,
+  ];
+  return practiceModes[rnd.nextInt(practiceModes.length)];
+}
+
+String getSpeedLevelLabel(double score) {
+  if (score >= 85) return t('expert', 'expert');
+  if (score >= 70) return t('advanced', 'advanced');
+  if (score >= 50) return t('intermediate', 'intermediate');
+  return t('beginner', 'beginner');
+}
+
+String getSpeedStatusMessage(double score) {
+  if (score >= 85) return t('status: doing great 👍', 'Status: doing great 👍');
+  if (score >= 70) return t('status: keep pushing forward 💪', 'Status: keep pushing forward 💪');
+  if (score >= 50) return t('status: steady progress', 'Status: steady progress');
+  return t('status: keep practicing', 'Status: keep practicing');
+}
+
 class Question {
   final int noteIndex;
   final TestMode mode;
-  Question(this.noteIndex, this.mode);
+  final List<int> options;
+
+  Question(this.noteIndex, this.mode, this.options);
+}
+
+class CountdownTimer {
+  final int seconds;
+  late Timer _timer;
+  int _remainingSeconds;
+  final VoidCallback onTimeUp;
+  final ValueChanged<int> onTick;
+
+  CountdownTimer({
+    required this.seconds,
+    required this.onTimeUp,
+    required this.onTick,
+  }) : _remainingSeconds = seconds;
+
+  void start() {
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      _remainingSeconds--;
+      onTick(_remainingSeconds);
+      if (_remainingSeconds <= 0) {
+        _timer.cancel();
+        onTimeUp();
+      }
+    });
+  }
+
+  void cancel() {
+    _timer.cancel();
+  }
 }
 
 class _TestPageState extends State<TestPage> {
@@ -1662,18 +1740,27 @@ class _TestPageState extends State<TestPage> {
   int _solfegeScore = 0;
   int _keyScore = 0;
   int _staffScore = 0;
+  int _wrongCount = 0;
   bool _testFinished = false;
+  bool _isTestStarted = false;
   int? _selectedIndex;
   String? _feedback;
+  bool _questionAnswered = false;
   final Random _random = Random();
   String _playerName = 'Guest';
   late SharedPreferences _prefs;
+
+  CountdownTimer? _countdownTimer;
+  int _remainingTime = 0;
+  int _selectedCountdown = 5; // Default to 5 seconds
+  double _accumulatedCorrectSeconds = 0.0;
+  DateTime? _questionStartTime;
+  double _lastSpeedScore = 0.0;
 
   @override
   void initState() {
     super.initState();
     _initPrefsAndShowNameDialog();
-    _prepareTest();
   }
 
   Future<void> _initPrefsAndShowNameDialog() async {
@@ -1737,7 +1824,7 @@ class _TestPageState extends State<TestPage> {
     );
   }
 
-  Future<void> _saveTestResult() async {
+  Future<void> _saveTestResult(double speedScore) async {
     final result = TestResult(
       playerName: _playerName,
       totalScore: _score,
@@ -1745,6 +1832,7 @@ class _TestPageState extends State<TestPage> {
       solfegeScore: _solfegeScore,
       keyScore: _keyScore,
       staffScore: _staffScore,
+      speedScore: speedScore,
       timestamp: DateTime.now(),
       mode: _mode,
     );
@@ -1761,6 +1849,11 @@ class _TestPageState extends State<TestPage> {
   }
 
   void _prepareTest() {
+    _countdownTimer?.cancel();
+    _accumulatedCorrectSeconds = 0.0;
+    _wrongCount = 0;
+    _questionAnswered = false;
+    _questionStartTime = null;
     // set total based on mode
     setState(() {
       if (_mode == TestMode.mixed) {
@@ -1769,12 +1862,12 @@ class _TestPageState extends State<TestPage> {
         _totalQuestions = 20;
       }
       _questions = List.generate(_totalQuestions, (_) {
-        // for mixed choose random mode per question
         final mode = _mode == TestMode.mixed
-            ? TestMode.values[_random.nextInt(TestMode.values.length - 0)]
+            ? _randomPracticeMode(_random)
             : _mode;
         final noteIndex = _random.nextInt(notes.length);
-        return Question(noteIndex, mode);
+        final options = _makeOptions(noteIndex);
+        return Question(noteIndex, mode, options);
       });
       _currentQuestion = 0;
       _score = 0;
@@ -1789,7 +1882,15 @@ class _TestPageState extends State<TestPage> {
     // Auto-play audio for audio-based questions after UI is built
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _autoPlayIfAudio();
+      _startCountdown();
     });
+  }
+
+  void _startTest() {
+    setState(() {
+      _isTestStarted = true;
+    });
+    _prepareTest();
   }
 
   void _autoPlayIfAudio() {
@@ -1801,34 +1902,148 @@ class _TestPageState extends State<TestPage> {
   }
 
   void _nextQuestion() {
-    if (_currentQuestion >= _questions.length) {
-      setState(() {
-        _testFinished = true;
-      });
-      // Save result to leaderboard
-      _saveTestResult();
-      return;
+    _countdownTimer?.cancel();
+    if (_questions.isEmpty) return;
+    final wasUnanswered = !_questionAnswered;
+    if (wasUnanswered) {
+      _wrongCount++;
+      _feedback = 'wrong';
     }
+    final willFinish = _currentQuestion >= _questions.length - 1;
     setState(() {
       _selectedIndex = null;
       _feedback = null;
-      _currentQuestion++;
+      _questionAnswered = false;
+      if (willFinish) {
+        _currentQuestion = _questions.length;
+        _testFinished = true;
+      } else {
+        _currentQuestion++;
+      }
     });
-    // Auto-play for audio questions after advancing
+    if (willFinish) {
+      final speedScore = _calculateSpeedScore();
+      _lastSpeedScore = speedScore;
+      _saveTestResult(speedScore);
+      _showSpeedScoreDialog(speedScore);
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _autoPlayIfAudio());
+    _startCountdown();
+  }
+
+  void _startCountdown() {
+    _countdownTimer?.cancel();
+    setState(() {
+      _remainingTime = _selectedCountdown;
+    });
+    _questionStartTime = DateTime.now();
+    _countdownTimer = CountdownTimer(
+      seconds: _selectedCountdown,
+      onTimeUp: _nextQuestion,
+      onTick: (remaining) {
+        setState(() {
+          _remainingTime = remaining;
+        });
+      },
+    );
+    _countdownTimer!.start();
+  }
+
+  double _calculateSpeedScore() {
+    if (_totalQuestions == 0) return 0.0;
+    final timeLimit = _selectedCountdown.toDouble();
+    if (timeLimit <= 0) return 0.0;
+    final penaltyPerWrong = timeLimit * 1.2;
+    final adjustedAvg = (_accumulatedCorrectSeconds + _wrongCount * penaltyPerWrong) / _totalQuestions;
+    final normalized = adjustedAvg / timeLimit;
+    final score = (1 - normalized) * 100;
+    return score.clamp(0.0, 100.0);
+  }
+
+  void _showSpeedScoreDialog(double speedScore) {
+    final levelLabel = getSpeedLevelLabel(speedScore);
+    final statusMessage = getSpeedStatusMessage(speedScore);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _autoPlayIfAudio();
+      if (!mounted) return;
+      showDialog(
+        context: context,
+        builder: (context) {
+          return AlertDialog(
+            title: Text(t('Speed score', 'Speed score')),
+            content: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('${t('speed score', 'Speed score')}: ${speedScore.toStringAsFixed(0)}'),
+                  const SizedBox(height: 8),
+                  Text('${t('Level', 'Level')}: $levelLabel'),
+                  const SizedBox(height: 12),
+                  Table(
+                    columnWidths: const {0: FlexColumnWidth(2), 1: FlexColumnWidth(3)},
+                    children: [
+                      _buildSpeedScoreRow('≥ 85', t('expert', 'expert')),
+                      _buildSpeedScoreRow('70 – 84', t('advanced', 'advanced')),
+                      _buildSpeedScoreRow('50 – 69', t('intermediate', 'intermediate')),
+                      _buildSpeedScoreRow('< 50', t('beginner', 'beginner')),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    statusMessage,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    t('Hint: Try answering a bit faster', 'Hint: Try answering a bit faster'),
+                    style: const TextStyle(fontStyle: FontStyle.italic),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: Text(t('Đóng', 'Close')),
+              ),
+            ],
+          );
+        },
+      );
     });
   }
+
+  TableRow _buildSpeedScoreRow(String range, String label) => TableRow(
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4.0),
+            child: Text(
+              range,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4.0),
+            child: Text(label),
+          ),
+        ],
+      );
 
   void _handleAnswer(int index) {
     if (_selectedIndex != null) return; // already answered
     setState(() {
+      _questionAnswered = true;
       _selectedIndex = index;
       // play the tapped key sound for feedback
       playNoteAssetByIndex(index);
       final currentQ = _questions[_currentQuestion];
       final correctIndex = currentQ.noteIndex;
       if (index == correctIndex) {
+        final timeSpent = _questionStartTime == null
+            ? 0.0
+            : DateTime.now().difference(_questionStartTime!).inMilliseconds / 1000.0;
+        final trackedTime = timeSpent.clamp(0.0, double.infinity);
+        _accumulatedCorrectSeconds += trackedTime;
         _score++;
         _feedback = 'correct';
         // Track score by category
@@ -1850,6 +2065,7 @@ class _TestPageState extends State<TestPage> {
             break;
         }
       } else {
+        _wrongCount++;
         _feedback = 'wrong';
       }
     });
@@ -1859,15 +2075,26 @@ class _TestPageState extends State<TestPage> {
   }
 
   void _restartTest() {
+    _countdownTimer?.cancel();
     setState(() {
       _currentQuestion = 0;
       _score = 0;
       _audioScore = 0;
       _solfegeScore = 0;
       _keyScore = 0;
+      _staffScore = 0;
       _testFinished = false;
+      _isTestStarted = false;
+      _selectedIndex = null;
+      _feedback = null;
+      _remainingTime = 0;
+      _questions = [];
+      _accumulatedCorrectSeconds = 0.0;
+      _questionStartTime = null;
+      _wrongCount = 0;
+      _questionAnswered = false;
+      _lastSpeedScore = 0.0;
     });
-    _prepareTest();
   }
 
   Widget _buildTestFinishedScreen(bool isMobile, double horizontalPadding, double verticalPadding, double titleFontSize) {
@@ -1909,6 +2136,17 @@ class _TestPageState extends State<TestPage> {
                     ),
                   ),
                 ),
+                const SizedBox(height: 12),
+                Text(
+                  '${t('Speed score', 'Speed score')}: ${_lastSpeedScore.toStringAsFixed(0)} (${getSpeedLevelLabel(_lastSpeedScore)})',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.teal),
+                  textAlign: TextAlign.center,
+                ),
+                Text(
+                  getSpeedStatusMessage(_lastSpeedScore),
+                  style: TextStyle(fontSize: 14, color: Colors.grey.shade700),
+                  textAlign: TextAlign.center,
+                ),
                 SizedBox(height: verticalPadding),
                 if (_mode == TestMode.mixed || _audioScore > 0)
                   _buildScoreCard(t('🎵 Nghe nhạc', '🎵 Audio'), _audioScore, 'Audio'),
@@ -1935,23 +2173,97 @@ class _TestPageState extends State<TestPage> {
     );
   }
 
+  Widget _buildTestSetupScreen(bool isMobile, double horizontalPadding, double verticalPadding, double titleFontSize) {
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.all(horizontalPadding),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(height: verticalPadding),
+              Text(
+                t('Chọn bài kiểm tra', 'Choose a test'),
+                style: TextStyle(fontSize: titleFontSize, fontWeight: FontWeight.bold),
+              ),
+              SizedBox(height: verticalPadding),
+              Text(
+                t('Loại bài kiểm tra', 'Test mode'),
+                style: TextStyle(fontSize: isMobile ? 16 : 18, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              DropdownButton<TestMode>(
+                value: _mode,
+                isExpanded: true,
+                items: [
+                  DropdownMenuItem(value: TestMode.mixed, child: Text(t('Trộn (100 câu)', 'Mixed (100)'))),
+                  DropdownMenuItem(value: TestMode.audioToNote, child: Text(t('Nghe -> Nốt', 'Audio -> Note'))),
+                  DropdownMenuItem(value: TestMode.solfegeToIntl, child: Text(t('Solfège -> Quốc tế', 'Solfège -> Intl'))),
+                  DropdownMenuItem(value: TestMode.intlToKey, child: Text(t('Quốc tế -> Phím', 'Intl -> Key'))),
+                  DropdownMenuItem(value: TestMode.staffNotation, child: Text(t('Khuông nhạc -> Nốt', 'Staff -> Note'))),
+                ],
+                onChanged: (v) {
+                  if (v == null) return;
+                  setState(() {
+                    _mode = v;
+                  });
+                },
+              ),
+              const SizedBox(height: 8),
+              Text(
+                t('Trộn: 100 câu; các chế độ khác: 20 câu', 'Mixed: 100 questions; other modes: 20 questions'),
+                style: TextStyle(fontSize: 14, color: Colors.grey[600]),
+              ),
+              SizedBox(height: verticalPadding),
+              Text(
+                t('Số giây mỗi câu', 'Seconds per question'),
+                style: TextStyle(fontSize: isMobile ? 16 : 18, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              DropdownButton<int>(
+                value: _selectedCountdown,
+                isExpanded: true,
+                items: [1, 3, 5, 7, 9].map((e) {
+                  return DropdownMenuItem(
+                    value: e,
+                    child: Text('$e ${t('giây', 'seconds')}'),
+                  );
+                }).toList(),
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() {
+                    _selectedCountdown = value;
+                  });
+                },
+              ),
+              SizedBox(height: verticalPadding * 1.5),
+              FilledButton(
+                onPressed: _startTest,
+                child: Text(t('Bắt đầu bài kiểm tra', 'Start Test')),
+              ),
+              SizedBox(height: verticalPadding),
+              Text(
+                t('Chọn chế độ và thời gian rồi nhấn bắt đầu để xem câu hỏi đầu tiên.', 'Pick a mode and timer, then tap Start to see the first question.'),
+                style: TextStyle(fontSize: 14, color: Colors.grey[700]),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isMobile = MediaQuery.of(context).size.width < 768;
     final horizontalPadding = isMobile ? 16.0 : 24.0;
     final verticalPadding = isMobile ? 12.0 : 24.0;
     final titleFontSize = isMobile ? 24.0 : 28.0;
-    
     if (_testFinished) {
       return _buildTestFinishedScreen(isMobile, horizontalPadding, verticalPadding, titleFontSize);
     }
-    // Safety check: ensure current question index is valid
-    if (_currentQuestion >= _questions.length) {
-      setState(() {
-        _testFinished = true;
-      });
-      _saveTestResult();
-      return _buildTestFinishedScreen(isMobile, horizontalPadding, verticalPadding, titleFontSize);
+    if (!_isTestStarted) {
+      return _buildTestSetupScreen(isMobile, horizontalPadding, verticalPadding, titleFontSize);
     }
     final currentQ = _questions[_currentQuestion];
     
@@ -2039,6 +2351,15 @@ class _TestPageState extends State<TestPage> {
                     ),
                   ),
                 ),
+              SizedBox(height: 12),
+              Text(
+                t('Thời gian còn lại:', 'Time remaining:'),
+                style: TextStyle(fontSize: 16),
+              ),
+              Text(
+                '$_remainingTime ${t('giây', 'seconds')}',
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Colors.red),
+              ),
             ],
           ),
         ),
@@ -2071,10 +2392,10 @@ class _TestPageState extends State<TestPage> {
 
   Widget _buildQuestionArea(Question q, bool isMobile) {
     final note = notes[q.noteIndex];
+    final options = q.options;
     switch (q.mode) {
       case TestMode.audioToNote:
         // Play button + multiple choice (international names)
-        final options = _makeOptions(q.noteIndex);
         return Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -2102,7 +2423,6 @@ class _TestPageState extends State<TestPage> {
           ],
         );
       case TestMode.solfegeToIntl:
-        final options = _makeOptions(q.noteIndex);
         return Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -2137,7 +2457,6 @@ class _TestPageState extends State<TestPage> {
           ],
         );
       case TestMode.staffNotation:
-        final options = _makeOptions(q.noteIndex);
         return Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -2180,9 +2499,8 @@ class _TestPageState extends State<TestPage> {
             ),
           ],
         );
-      case TestMode.mixed:
-        // Mixed delegates to its embedded mode (we set q.mode earlier)
-        return _buildQuestionArea(Question(q.noteIndex, TestMode.values[_random.nextInt(TestMode.values.length)]), isMobile);
+      default:
+        return const SizedBox.shrink();
     }
   }
 
@@ -2205,7 +2523,6 @@ class LeaderboardPage extends StatefulWidget {
 
 class _LeaderboardPageState extends State<LeaderboardPage> {
   late SharedPreferences _prefs;
-  List<TestResult> _allResults = [];
   List<LeaderboardEntry> _leaderboard = [];
   TestMode? _filterMode;
 
@@ -2243,7 +2560,6 @@ class _LeaderboardPageState extends State<LeaderboardPage> {
     }
 
     setState(() {
-      _allResults = results;
       _leaderboard = leaderboard;
     });
   }
@@ -2254,7 +2570,6 @@ class _LeaderboardPageState extends State<LeaderboardPage> {
     final horizontalPadding = isMobile ? 16.0 : 24.0;
     final verticalPadding = isMobile ? 12.0 : 24.0;
     final titleFontSize = isMobile ? 24.0 : 28.0;
-
     return Scaffold(
       body: SafeArea(
         child: Padding(
@@ -2394,6 +2709,11 @@ class _LeaderboardPageState extends State<LeaderboardPage> {
                                         ),
                                       ),
                                     ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '${entry.result.speedScore.toStringAsFixed(1)} ${t('điểm phản xạ', 'speed score')}',
+                                    style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
                                   ),
                                   if (entry.result.mode != TestMode.mixed)
                                     Padding(
@@ -2535,6 +2855,18 @@ class _ProgressPageState extends State<ProgressPage> {
     final horizontalPadding = isMobile ? 16.0 : 24.0;
     final verticalPadding = isMobile ? 12.0 : 24.0;
     final titleFontSize = isMobile ? 24.0 : 28.0;
+    final avgSpeedScore = _allResults.isNotEmpty
+        ? _allResults.map((r) => r.speedScore).reduce((a, b) => a + b) / _allResults.length
+        : 0.0;
+    final bestSpeedScore = _allResults.isNotEmpty
+        ? _allResults.map((r) => r.speedScore).reduce(max)
+        : 0.0;
+    final avgSpeedLabel = avgSpeedScore > 0
+        ? '${avgSpeedScore.toStringAsFixed(1)}/100'
+        : t('Chưa có dữ liệu', 'No data');
+    final bestSpeedLabel = bestSpeedScore > 0
+        ? '${bestSpeedScore.toStringAsFixed(1)}/100'
+        : t('Chưa có dữ liệu', 'No data');
 
     return Scaffold(
       body: SafeArea(
@@ -2596,17 +2928,37 @@ class _ProgressPageState extends State<ProgressPage> {
                     children: [
                       Expanded(
                         child: _buildStatCard(
-                            t('📈 Điểm trung bình', '📈 Average score'),
-                            (_allResults.map((r) => r.totalScore).reduce((a, b) => a + b) ~/ _allResults.length).toString() + '/20',
-                            Colors.purple,
-                          ),
+                          t('📈 Điểm trung bình', '📈 Average score'),
+                          (_allResults.map((r) => r.totalScore).reduce((a, b) => a + b) ~/ _allResults.length).toString() + '/20',
+                          Colors.purple,
+                        ),
                       ),
                       SizedBox(width: 12),
                       Expanded(
-                          child: _buildStatCard(
+                        child: _buildStatCard(
                           t('📅 Ngày luyện', '📅 Practice days'),
                           _last7Days.length.toString(),
                           Colors.indigo,
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _buildStatCard(
+                          t('💨 Điểm tốc độ trung bình', '💨 Avg speed score'),
+                          avgSpeedLabel,
+                          Colors.teal,
+                        ),
+                      ),
+                      SizedBox(width: 12),
+                      Expanded(
+                        child: _buildStatCard(
+                          t('🏅 Điểm tốc độ cao nhất', '🏅 Best speed score'),
+                          bestSpeedLabel,
+                          Colors.red,
                         ),
                       ),
                     ],
@@ -2640,51 +2992,67 @@ class _ProgressPageState extends State<ProgressPage> {
                           final dayOfWeek = dayNames[daily.date.weekday % 7];
                           final formattedDate = '$dayOfWeek, ${daily.date.day.toString().padLeft(2, '0')}/${daily.date.month.toString().padLeft(2, '0')}';
                           
+                          final speedSummary = daily.averageSpeedScore > 0
+                              ? '${daily.averageSpeedScore.toStringAsFixed(1)} ${t('điểm tốc độ', 'avg speed score')} • ${daily.bestSpeedScore.toStringAsFixed(1)} ${t('điểm tốc độ cao nhất', 'best speed score')} • ${getSpeedLevelLabel(daily.averageSpeedScore)}'
+                              : t('Chưa có dữ liệu tốc độ', 'No speed data yet');
                           return Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8.0),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                Expanded(
-                                  flex: 2,
-                                  child: Text(
-                                    formattedDate,
-                                    style: const TextStyle(fontWeight: FontWeight.w500),
-                                  ),
-                                ),
-                                Expanded(
-                                  flex: 1,
-                                  child: Text(
-                                    '${daily.testsCompleted}x',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: Colors.grey.shade600,
-                                    ),
-                                  ),
-                                ),
-                                Expanded(
-                                  flex: 2,
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(8),
-                                    child: LinearProgressIndicator(
-                                      value: daily.bestScore / 20,
-                                      minHeight: 8,
-                                      backgroundColor: Colors.grey.shade200,
-                                      valueColor: AlwaysStoppedAnimation<Color>(
-                                        daily.bestScore >= 18
-                                            ? Colors.green
-                                            : daily.bestScore >= 15
-                                                ? Colors.blue
-                                                : Colors.orange,
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Expanded(
+                                      flex: 2,
+                                      child: Text(
+                                        formattedDate,
+                                        style: const TextStyle(fontWeight: FontWeight.w500),
                                       ),
                                     ),
-                                  ),
+                                    Expanded(
+                                      flex: 1,
+                                      child: Text(
+                                        '${daily.testsCompleted}x',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: Colors.grey.shade600,
+                                        ),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      flex: 2,
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: LinearProgressIndicator(
+                                          value: daily.bestScore / 20,
+                                          minHeight: 8,
+                                          backgroundColor: Colors.grey.shade200,
+                                          valueColor: AlwaysStoppedAnimation<Color>(
+                                            daily.bestScore >= 18
+                                                ? Colors.green
+                                                : daily.bestScore >= 15
+                                                    ? Colors.blue
+                                                    : Colors.orange,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    SizedBox(width: 8),
+                                    Text(
+                                      '${daily.bestScore}/20',
+                                      style: const TextStyle(fontWeight: FontWeight.bold),
+                                    ),
+                                  ],
                                 ),
-                                SizedBox(width: 8),
+                                const SizedBox(height: 6),
                                 Text(
-                                  '${daily.bestScore}/20',
-                                  style: const TextStyle(fontWeight: FontWeight.bold),
+                                  speedSummary,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.grey.shade600,
+                                  ),
                                 ),
                               ],
                             ),
@@ -3077,7 +3445,7 @@ class _ContactPageState extends State<ContactPage> {
               context,
               Icons.email,
               t('Email', 'Email'),
-              'support@pianoflashcards.com',
+              'trungle98hn@gmail.com',
             ),
             const SizedBox(height: 12),
 
@@ -3085,7 +3453,7 @@ class _ContactPageState extends State<ContactPage> {
               context,
               Icons.public,
               t('Website', 'Website'),
-              'www.pianoflashcards.com',
+              'https://notemaster-piano.vercel.app/',
             ),
             const SizedBox(height: 24),
 
@@ -3099,7 +3467,12 @@ class _ContactPageState extends State<ContactPage> {
             Row(
               mainAxisAlignment: MainAxisAlignment.start,
               children: [
-                _buildSocialButton(context, Icons.facebook, 'Facebook'),
+                _buildSocialButton(
+                  context,
+                  Icons.facebook,
+                  'Facebook',
+                  url: 'https://www.facebook.com/trunglq.gre/',
+                ),
                 const SizedBox(width: 12),
                 _buildSocialButton(context, Icons.language, 'Twitter'),
                 const SizedBox(width: 12),
@@ -3206,7 +3579,12 @@ class _ContactPageState extends State<ContactPage> {
     );
   }
 
-  Widget _buildSocialButton(BuildContext context, IconData icon, String label) {
+  Widget _buildSocialButton(
+    BuildContext context,
+    IconData icon,
+    String label, {
+    String? url,
+  }) {
     return Tooltip(
       message: label,
       child: Container(
@@ -3217,9 +3595,24 @@ class _ContactPageState extends State<ContactPage> {
         child: IconButton(
           icon: Icon(icon),
           color: Theme.of(context).colorScheme.primary,
-          onPressed: () {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(t('Chuyển hướng tới ', 'Redirecting to ') + label)),
+          onPressed: () async {
+            final messenger = ScaffoldMessenger.of(context);
+            final redirectMessage = t('Chuyển hướng tới ', 'Redirecting to ');
+            if (url != null) {
+              final uri = Uri.tryParse(url);
+              final success = uri != null
+                  ? await launchUrl(
+                      uri,
+                      mode: LaunchMode.externalApplication,
+                    )
+                  : false;
+              messenger.showSnackBar(SnackBar(
+                content: Text(success ? '$redirectMessage$label' : t('Không thể mở liên kết.', 'Unable to open the link.')),
+              ));
+              return;
+            }
+            messenger.showSnackBar(
+              SnackBar(content: Text('$redirectMessage$label')),
             );
           },
         ),
@@ -3309,8 +3702,8 @@ class PrivacyPolicyPage extends StatelessWidget {
               context,
               t('Liên hệ', 'Contact'),
               t(
-                'Nếu bạn có bất kỳ câu hỏi nào về chính sách bảo mật này, vui lòng liên hệ với chúng tôi tại privacy@pianoflashcards.com',
-                'If you have any questions about this Privacy Policy, please contact us at privacy@pianoflashcards.com',
+                'Nếu bạn có bất kỳ câu hỏi nào về chính sách bảo mật này, vui lòng liên hệ với chúng tôi tại trungle98hn@gmail.com',
+                'If you have any questions about this Privacy Policy, please contact us at trungle98hn@gmail.com',
               ),
             ),
 
@@ -3341,7 +3734,3 @@ class PrivacyPolicyPage extends StatelessWidget {
     );
   }
 }
-
-  
-    
-  
